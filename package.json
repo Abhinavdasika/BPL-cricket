@@ -1,0 +1,13 @@
+{
+  "name": "bpl-boys-premium-league",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "BPL (Boys Premium League) - Phone Edition IPL Auction, Trading, WCC3-Style 3D Match & Developer Admin Console",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

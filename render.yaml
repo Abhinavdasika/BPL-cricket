@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: bpl-boys-premium-league
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: ADMIN_SECRET
+        value: BPL-ADMIN-2026
