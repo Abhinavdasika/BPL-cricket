@@ -547,6 +547,23 @@
   function getPlayer(id) { return state.players.find(p => p.id === id); }
   function getTeamPlayers(teamId) { return state.players.filter(p => p.teamId === teamId); }
 
+  function isOnline() { return typeof NET !== 'undefined' && NET.connected; }
+  function myClaimedTeamId() {
+    if (!isOnline()) return null;
+    for (const [tid, info] of Object.entries(NET.claims || {})) {
+      if (info && info.deviceId === NET.deviceId) return tid;
+    }
+    return null;
+  }
+  function canControlTeam(teamId) {
+    const t = getTeam(teamId);
+    if (!t) return false;
+    if (!isOnline()) return !!t.isHuman; // Offline Pass & Play: all human teams playable on 1 phone
+    return myClaimedTeamId() === teamId; // Online: STRICTLY only your own claimed team!
+  }
+  function isHostAllowed() { return !isOnline() || NET.isHost; }
+
+
   function roleBadge(role) {
     const map = {
       BAT: 'bg-blue-500/20 text-blue-300 border-blue-500/30',
@@ -638,6 +655,7 @@
     clearAuctionTimer();
     auctionInterval = setInterval(() => {
       if (state.screen !== 'auction' || !state.auction || state.auction.paused) return;
+      if (isOnline() && !NET.isHost) return; // Host is authoritative clock in Online Mode
       const a = state.auction;
       if (!a.currentPlayerId) return;
 
@@ -655,6 +673,7 @@
         finalizeCurrentLot();
       } else {
         updateAuctionLiveDOM();
+        if (isOnline() && NET.isHost && Number.isInteger(a.timeLeft)) NET.broadcastState();
       }
     }, 500);
   }
@@ -693,6 +712,11 @@
   function placeBid(teamId, fromRemote = false) {
     const a = state.auction;
     if (!a || !a.currentPlayerId) return;
+    if (a.paused) { toast('Auction is paused — wait for resume', 'warn'); return; }
+    if (!fromRemote && isOnline() && myClaimedTeamId() !== teamId) {
+      toast('You can only bid for your own claimed team!', 'warn');
+      return;
+    }
     const team = getTeam(teamId);
     const p = getPlayer(a.currentPlayerId);
     if (!team || !p) return;
@@ -1239,7 +1263,7 @@
     m.batSwingT = 0;
     m.calloutAlpha = 0;
 
-    if (bowlTeam.isHuman) {
+    if (canControlTeam(bowlTeam.id)) {
       m.phase = 'BOWL_AIM';
     } else {
       // AI sets up delivery, then waits for Human batter in BAT_PREP (zero rush!)
@@ -1251,7 +1275,7 @@
       const bowlerObj = getPlayer(bowlerRec.id);
       m.bowlQuality = Math.min(0.96, 0.56 + ((bowlerObj ? bowlerObj.bowl : 80) / 230) + Math.random() * 0.14);
       m.deliverySpeedKmh = calcDeliverySpeed(bowlerRec.bowlType, m.selectedVar, m.bowlQuality);
-      if (batTeam.isHuman) {
+      if (canControlTeam(batTeam.id)) {
         m.phase = 'BAT_PREP';
       } else {
         // AI vs AI
@@ -1283,7 +1307,7 @@
     SFX.tone(360 + m.bowlQuality * 300, 0.08, 'triangle', 0.12);
 
     const batTeam = getTeam(inn.batTeamId);
-    if (batTeam.isHuman) {
+    if (canControlTeam(batTeam.id)) {
       m.phase = 'BAT_PREP';
       render();
     } else {
@@ -2224,7 +2248,24 @@
     const leader = a.highestBidderId ? getTeam(a.highestBidderId) : null;
     const setNames = { 1: 'MARQUEE SET', 2: 'BATTERS SET', 3: 'WICKETKEEPERS', 4: 'ALL-ROUNDERS', 5: 'BOWLERS SET' };
 
-    const humanTeams = state.teams.filter(t => t.isHuman);
+    const myTid = myClaimedTeamId();
+    const humanTeams = isOnline()
+      ? (myTid ? state.teams.filter(t => t.id === myTid) : [])
+      : state.teams.filter(t => t.isHuman);
+    const claimPickerHTML = (isOnline() && !myTid) ? `
+      <div class="glass-card rounded-2xl p-3 border border-amber-400/60 space-y-2">
+        <div class="text-xs font-black text-amber-400">👤 Pick Your Team to Join Bidding</div>
+        <div class="grid grid-cols-2 gap-1.5">
+          ${state.teams.map(t => {
+            const taken = NET.claims[t.id];
+            return `<button data-claim-team="${t.id}" ${taken ? 'disabled' : ''} class="btn-tap p-2 rounded-xl border text-left text-xs font-bold ${taken ? 'bg-slate-900 border-slate-800 text-slate-500 opacity-60' : 'bg-slate-800 border-amber-500/40 text-white'}">
+              <div class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full" style="background:${t.color}"></span><span>${t.short}</span></div>
+              <div class="text-[9px] text-slate-400 truncate mt-0.5">${taken ? 'Taken by ' + taken.name : 'Tap to Claim'}</div>
+            </button>`;
+          }).join('')}
+        </div>
+      </div>
+    ` : '';
     const bidButtons = humanTeams.length > 0 ? humanTeams.map(t => {
       const sqCount = getTeamPlayers(t.id).length;
       const isLeading = a.highestBidderId === t.id;
@@ -2258,12 +2299,12 @@
             ${setNames[p.set] || 'POOL'} • LOT ${a.cursor + 1}/${a.queue.length}
           </span>
           <div class="flex items-center gap-1.5">
-            <button id="btnPauseAuction" class="btn-tap px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-bold text-slate-200">
-              ${a.paused ? '▶ Resume' : '⏸ Pause'}
-            </button>
-            <button id="btnHammerNow" class="btn-tap px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-[11px] font-bold text-amber-300">
-              🔨 Hammer
-            </button>
+            ${isHostAllowed() ? `
+              <button id="btnPauseAuction" class="btn-tap px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-bold text-slate-200">
+                ${a.paused ? '▶ Resume' : '⏸ Pause'}
+              </button>
+              <span class="text-[10px] font-bold text-emerald-400 px-2 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30">⏱️ Auto-Hammer</span>
+            ` : `<span class="text-[10px] font-bold text-emerald-400 px-2 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30">⏱️ Fair Auto-Hammer</span>`}
           </div>
         </div>
 
@@ -2323,10 +2364,11 @@
           </div>
         </div>
 
-        <!-- Human Pass & Play Bid Pad -->
+        ${claimPickerHTML}
+        <!-- Individual / Pass & Play Bid Pad -->
         <div class="space-y-1.5">
-          <div class="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 px-1">Tap Team to Bid (Pass &amp; Play)</div>
-          <div class="grid ${humanTeams.length === 1 ? 'grid-cols-1' : 'grid-cols-2'} gap-2" id="humanBidGrid">
+          <div class="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 px-1">${isOnline() ? (myTid ? 'Your Team Bid Control (Locked to ' + getTeam(myTid).short + ')' : 'Claim a Team Above to Bid') : 'Tap Team to Bid (Pass &amp; Play)'}</div>
+          <div class="grid ${humanTeams.length <= 1 ? 'grid-cols-1' : 'grid-cols-2'} gap-2" id="humanBidGrid">
             ${bidButtons}
           </div>
         </div>
@@ -2336,9 +2378,7 @@
           <button id="btnViewPurses" class="btn-tap py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200">
             💰 All Teams (${state.teams.length})
           </button>
-          <button id="btnAutoFill" class="btn-tap py-2.5 rounded-xl bg-blue-600/20 border border-blue-500/40 text-xs font-bold text-blue-300">
-            ⚡ Auto-Complete Draft
-          </button>
+          ${isHostAllowed() ? `<button id="btnAutoFill" class="btn-tap py-2.5 rounded-xl bg-blue-600/20 border border-blue-500/40 text-xs font-bold text-blue-300">⚡ Auto-Complete Draft</button>` : `<div class="py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-center text-[11px] font-bold text-slate-500">Live Online Sync</div>`}
         </div>
 
         <!-- Recent Auction Feed -->
@@ -2400,10 +2440,12 @@
     document.querySelectorAll('[data-bid-team]').forEach(btn => {
       btn.addEventListener('click', () => placeBid(btn.dataset.bidTeam));
     });
+    document.querySelectorAll('[data-claim-team]').forEach(btn => {
+      btn.addEventListener('click', () => NET.claimTeam(btn.dataset.claimTeam));
+    });
     const pauseBtn = document.getElementById('btnPauseAuction');
     if (pauseBtn) pauseBtn.addEventListener('click', () => { state.auction.paused = !state.auction.paused; render(); });
-    const hammerBtn = document.getElementById('btnHammerNow');
-    if (hammerBtn) hammerBtn.addEventListener('click', finalizeCurrentLot);
+
     const autoBtn = document.getElementById('btnAutoFill');
     if (autoBtn) autoBtn.addEventListener('click', () => {
       showModal(`
@@ -2488,8 +2530,12 @@
                     </div>
                   </div>
                   <div class="grid grid-cols-2 gap-2 pt-1">
-                    <button data-play-fix="${f.id}" class="btn-tap py-2 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 text-xs font-black">🏏 Play Live</button>
-                    <button data-sim-fix="${f.id}" class="btn-tap py-2 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs font-bold">⚡ Quick Sim</button>
+                    ${(!isOnline() || f.teamA === myClaimedTeamId() || f.teamB === myClaimedTeamId())
+                      ? `<button data-play-fix="${f.id}" class="btn-tap py-2 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 text-xs font-black">🏏 Play Your Match</button>`
+                      : `<div class="py-2 rounded-lg bg-slate-900 border border-slate-800 text-center text-[10px] font-bold text-slate-500">Other Teams' Match</div>`}
+                    ${isHostAllowed()
+                      ? `<button data-sim-fix="${f.id}" class="btn-tap py-2 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs font-bold">⚡ Quick Sim</button>`
+                      : `<div class="py-2 rounded-lg bg-slate-900 border border-slate-800 text-center text-[10px] font-bold text-slate-500">Host Can Sim</div>`}
                   </div>
                 </div>
               `;
@@ -2593,7 +2639,7 @@
             <div class="text-sm font-black text-white">${team.name}</div>
             <div class="text-[11px] text-slate-400">XI: <span class="text-emerald-400 font-bold">${team.xi.length}/11</span> • Overseas in XI: <span class="${osInXI > state.config.maxOverseasXI ? 'text-red-400' : 'text-sky-300'} font-bold">${osInXI}/${state.config.maxOverseasXI}</span> • Purse: <span class="text-amber-400 font-bold">${fmtCr(team.purse)}</span></div>
           </div>
-          <button id="btnAutoXI" class="btn-tap px-2.5 py-1.5 rounded-lg bg-amber-500/20 border border-amber-500/40 text-[10px] font-black text-amber-300">Auto XI</button>
+          ${canControlTeam(team.id) ? `<button id="btnAutoXI" class="btn-tap px-2.5 py-1.5 rounded-lg bg-amber-500/20 border border-amber-500/40 text-[10px] font-black text-amber-300">Auto XI</button>` : `<span class="text-[10px] font-bold text-slate-500">View Only</span>`}
         </div>
 
         <div class="space-y-1.5">
@@ -2609,7 +2655,7 @@
                   </div>
                   <div class="text-[10px] text-slate-400 mt-0.5">OVR ${p.ovr} • BAT ${p.bat} • BOWL ${p.bowl} • Bought ${fmtCr(p.soldPrice)}</div>
                 </div>
-                <button data-toggle-xi="${p.id}" class="btn-tap px-2.5 py-1.5 rounded-lg text-[10px] font-black shrink-0 ${inXI ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-slate-800 text-slate-400 border border-slate-700'}">
+                <button data-toggle-xi="${p.id}" ${!canControlTeam(team.id) ? 'disabled' : ''} class="btn-tap px-2.5 py-1.5 rounded-lg text-[10px] font-black shrink-0 ${inXI ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-slate-800 text-slate-400 border border-slate-700'} ${!canControlTeam(team.id) ? 'opacity-60' : ''}">
                   ${inXI ? 'IN XI ✓' : 'BENCH'}
                 </button>
               </div>
@@ -2623,7 +2669,9 @@
   let tradeFromId = null, tradeToId = null;
 
   function renderTradesTab() {
-    if (!tradeFromId || !getTeam(tradeFromId)) tradeFromId = state.teams[0].id;
+    const myTidTr = myClaimedTeamId();
+    if (isOnline() && myTidTr) tradeFromId = myTidTr;
+    else if (!tradeFromId || !getTeam(tradeFromId)) tradeFromId = state.teams[0].id;
     if (!tradeToId || !getTeam(tradeToId) || tradeToId === tradeFromId) {
       tradeToId = (state.teams.find(t => t.id !== tradeFromId) || state.teams[0]).id;
     }
@@ -2643,8 +2691,8 @@
           <div class="grid grid-cols-2 gap-2">
             <div>
               <label class="text-[10px] font-bold text-slate-400 uppercase">Your Team</label>
-              <select id="trFromTeam" class="mt-1 w-full bg-slate-900 border border-slate-700 rounded-xl px-2 py-2 text-xs font-bold text-white">
-                ${state.teams.map(t => `<option value="${t.id}" ${t.id === tradeFromId ? 'selected' : ''}>${t.short} (${fmtCr(t.purse)})</option>`).join('')}
+              <select id="trFromTeam" ${isOnline() && myTidTr ? 'disabled' : ''} class="mt-1 w-full bg-slate-900 border border-slate-700 rounded-xl px-2 py-2 text-xs font-bold text-white">
+                ${(isOnline() && myTidTr ? state.teams.filter(t => t.id === myTidTr) : state.teams).map(t => `<option value="${t.id}" ${t.id === tradeFromId ? 'selected' : ''}>${t.short} (${fmtCr(t.purse)})</option>`).join('')}
               </select>
             </div>
             <div>
@@ -2691,9 +2739,13 @@
                   <div class="text-xs font-bold text-white">${f.short} sends <span class="text-blue-300">${op.name}</span> ${tr.cashCr > 0 ? '+ ' + fmtCr(tr.cashCr) : ''} ↔ ${t.short} sends <span class="text-emerald-300">${rp.name}</span></div>
                   <div class="text-[10px] text-slate-400">${tr.note}</div>
                   <div class="grid grid-cols-3 gap-1.5">
-                    <button data-tr-act="ACCEPT" data-tr-id="${tr.id}" class="btn-tap py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] font-black">Accept</button>
-                    <button data-tr-act="REJECT" data-tr-id="${tr.id}" class="btn-tap py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold">Decline</button>
-                    <button data-tr-act="VETO" data-tr-id="${tr.id}" class="btn-tap py-1.5 rounded-lg bg-red-500/20 border border-red-500/40 text-red-300 text-[11px] font-bold">Host Veto</button>
+                    ${(!isOnline() || tr.toTeamId === myTidTr || (!getTeam(tr.toTeamId).isHuman && NET.isHost))
+                      ? `<button data-tr-act="ACCEPT" data-tr-id="${tr.id}" class="btn-tap py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] font-black">Accept</button>
+                         <button data-tr-act="REJECT" data-tr-id="${tr.id}" class="btn-tap py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold">Decline</button>`
+                      : `<div class="col-span-2 py-1.5 rounded-lg bg-slate-900 text-center text-[10px] text-slate-500 font-bold">Waiting for ${t.short}</div>`}
+                    ${isHostAllowed()
+                      ? `<button data-tr-act="VETO" data-tr-id="${tr.id}" class="btn-tap py-1.5 rounded-lg bg-red-500/20 border border-red-500/40 text-red-300 text-[11px] font-bold">Host Veto</button>`
+                      : `<div class="py-1.5 rounded-lg bg-slate-900 text-center text-[10px] text-slate-500">Host Only</div>`}
                   </div>
                 </div>
               `;
@@ -2890,8 +2942,8 @@
 
     const inn = currentInnings();
     const batT = getTeam(inn.batTeamId), bowlT = getTeam(inn.bowlTeamId);
-    const striker = inn.order[inn.strikerIdx];
-    const nonStriker = inn.order[inn.nonStrikerIdx];
+    const striker = inn.order[inn.strikerIdx] || inn.order[0];
+    const nonStriker = inn.order[inn.nonStrikerIdx] || inn.order[1] || striker;
     const bowler = inn.bowlers[inn.activeBowlerIdx];
     const oversStr = `${Math.floor(inn.balls / 6)}.${inn.balls % 6}`;
     const crr = inn.balls > 0 ? ((inn.runs / inn.balls) * 6).toFixed(1) : '0.0';
@@ -3174,7 +3226,7 @@
       const host = this.getHost();
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const pName = encodeURIComponent(getPlayerName() || 'Player');
-      const url = `${proto}//${host}/party/${encodeURIComponent(code)}?deviceId=${encodeURIComponent(this.deviceId)}&name=${pName}`;
+      const url = `${proto}//${host}/party/${encodeURIComponent(code)}?deviceId=${encodeURIComponent(this.deviceId)}&name=${pName}&host=${asHost ? '1' : '0'}`;
       try {
         this.ws = new WebSocket(url);
       } catch (_) {
@@ -3196,8 +3248,11 @@
         } else if (msg.type === 'KICKED') {
           this.disconnect();
           toast('Removed from room by BPL Developer', 'error');
+        } else if (msg.type === 'ERROR_MSG') {
+          toast(msg.message || 'Action blocked', 'warn');
         } else if (msg.type === 'WELCOME') {
           this.connId = msg.connId;
+          this.isHost = !!msg.isHost;
           this.peers = msg.peers || 1;
           this.claims = msg.claims || {};
           if (!this.isHost && msg.state) {
@@ -3210,6 +3265,7 @@
           if (msg.peers) this.peers = msg.peers;
           if (msg.claims) this.claims = msg.claims;
           updateRoomBadge();
+          render();
         } else if (msg.type === 'STATE_UPDATE' && msg.state) {
           const prevScreen = state.screen;
           state = { ...state, ...msg.state, activeMatch: state.activeMatch };
@@ -3238,6 +3294,11 @@
     },
     sendBid(teamId) {
       if (this.connected) this.send({ type: 'BID', payload: { teamId } });
+    },
+    claimTeam(teamId) {
+      if (!this.connected) return;
+      this.send({ type: 'CLAIM_TEAM', payload: { teamId, name: getPlayerName() || 'Player' } });
+      toast('Claiming team...', 'info');
     }
   };
 
@@ -3286,6 +3347,22 @@
             </div>
             <div class="text-xl font-black text-amber-400 tracking-widest">${NET.roomId}</div>
             <button id="mCopyInvite" class="btn-tap w-full py-2 rounded-lg bg-emerald-500 text-slate-950 text-xs font-black">📋 Copy Friend Invite Link</button>
+            ${state.teams.length > 0 ? `
+              <div class="pt-2 border-t border-emerald-500/20 space-y-1.5">
+                <div class="text-[10px] font-black text-amber-300 uppercase">Your Team (${myClaimedTeamId() ? getTeam(myClaimedTeamId()).short : 'None Selected'})</div>
+                <div class="grid grid-cols-2 gap-1.5 max-h-36 overflow-y-auto">
+                  ${state.teams.map(t => {
+                    const owner = NET.claims[t.id];
+                    const mine = owner && owner.deviceId === NET.deviceId;
+                    const takenOther = owner && !mine;
+                    return `<button data-modal-claim="${t.id}" ${takenOther ? 'disabled' : ''} class="btn-tap px-2 py-1.5 rounded-lg border text-left text-[10px] font-bold ${mine ? 'bg-amber-500/25 border-amber-400 text-amber-200' : takenOther ? 'bg-slate-900 border-slate-800 text-slate-500 opacity-60' : 'bg-slate-900 border-slate-700 text-white'}">
+                      <div class="truncate">${t.short} — ${t.name}</div>
+                      <div class="text-[9px] text-slate-400 truncate">${mine ? '✓ YOUR TEAM' : takenOther ? '🔒 ' + owner.name : 'Tap to Claim'}</div>
+                    </button>`;
+                  }).join('')}
+                </div>
+              </div>
+            ` : `<div class="text-[10px] text-slate-300">Once Host launches the auction, pick your team to bid &amp; play!</div>`}
             <button id="mLeaveRoom" class="btn-tap w-full py-2 rounded-lg bg-slate-800 text-red-300 text-xs font-bold">Disconnect (Offline Mode)</button>
           </div>
         ` : `
@@ -3306,6 +3383,9 @@
         </div>
       `);
       document.getElementById('mCloseNet').addEventListener('click', closeModal);
+      document.querySelectorAll('[data-modal-claim]').forEach(btn => {
+        btn.addEventListener('click', () => { saveName(); NET.claimTeam(btn.dataset.modalClaim); closeModal(); });
+      });
       const saveName = () => {
         const v = document.getElementById('mMyName').value.trim();
         if (v) { setPlayerName(v); NET.pingAdmin('HEARTBEAT'); }
